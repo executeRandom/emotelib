@@ -12,6 +12,13 @@
     <!-- Shizuku 的客户端权限：不声明的话授权流程会被拒（提示还是「adb 权限受限」） -->
     <uses-permission android:name="moe.shizuku.manager.permission.API_V23" />
 
+    <!-- Android 11+ 的包可见性过滤：不声明的话查不到 QQ/微信/TIM，会误判成未安装 -->
+    <queries>
+        <package android:name="com.tencent.mobileqq" />
+        <package android:name="com.tencent.mm" />
+        <package android:name="com.tencent.tim" />
+    </queries>
+
     <application
         android:label="EmoteLib"
         android:icon="@mipmap/ic_launcher"

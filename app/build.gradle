@@ -14,8 +14,8 @@ android {
         applicationId "com.lorem.picker"
         minSdk 29
         targetSdk 36
-        versionCode 15
-        versionName "0.15"
+        versionCode 21
+        versionName "0.21"
     }
     signingConfigs {
         release {
@@ -61,4 +61,3 @@ dependencies {
         exclude group: 'androidx.annotation'
     }
 }
-

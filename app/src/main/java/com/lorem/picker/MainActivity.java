@@ -460,7 +460,7 @@ public class MainActivity extends Activity {
             repo.putInt("ballOn", 1);   // 记着"球是开着的"，被系统清掉后唤醒广播会把它拉回来
             Toast.makeText(this, "悬浮球已启动，拖拽以改变位置", Toast.LENGTH_SHORT).show();
             if (repo.getInt("ballqq", 1) == 1 && !OverlayService.hasUsageAccess(this)) {
-                Toast.makeText(this, "想让悬浮球只在 QQ 前台出现的话，去开“使用情况访问”权限"
+                Toast.makeText(this, "想让悬浮球只在 QQ 或微信前台出现的话，去开“使用情况访问”权限"
                         + "（先是一直显示的）", Toast.LENGTH_LONG).show();
             }
         } catch (Exception e) {
@@ -1153,7 +1153,7 @@ public class MainActivity extends Activity {
                 "授权 EmoteLib 访问存储…",
                 pv ? "点击预览：开（单击预览）" : "点击预览：关（单击发送）",
                 su ? "显示使用次数：开" : "显示使用次数：关",
-                bq ? "悬浮球显示：只在 QQ 前台" : "悬浮球显示：一直显示",
+                bq ? "悬浮球显示：只在 QQ 或微信前台" : "悬浮球显示：一直显示",
                 exempt ? "后台保活：已加入省电白名单" : "后台保活：加入省电白名单…",
                 "导出日志"};
         new android.app.AlertDialog.Builder(this)
@@ -1190,13 +1190,13 @@ public class MainActivity extends Activity {
                         final int nv = bq ? 0 : 1;
                         repo.putInt("ballqq", nv);   // 球在跑的话，下一拍就生效，不用重启
                         if (nv == 1 && !OverlayService.hasUsageAccess(this)) {
-                            Toast.makeText(this, "悬浮球要“只在 QQ 前台”出现，得先开"
+                            Toast.makeText(this, "悬浮球要“只在 QQ 或微信前台”出现，得先开"
                                     + "“使用情况访问”权限，我给你打开设置页了",
                                     Toast.LENGTH_LONG).show();
                             OverlayService.openUsageAccessSettings(this);
                         } else {
                             Toast.makeText(this, nv == 1
-                                    ? "悬浮球改成只在 QQ 前台出现了"
+                                    ? "悬浮球改成只在 QQ 或微信前台出现了"
                                     : "悬浮球改成一直显示了", Toast.LENGTH_LONG).show();
                             showMore();
                         }
@@ -1572,17 +1572,17 @@ public class MainActivity extends Activity {
                 + "单击“导入”后根据情况选择从相册导入，或从 QQ 表情收藏导入。"
                 + "若从 QQ 导入需要 Shizuku 服务，请按提示步骤进行。"
                 + "部分系统可能不支持此功能。\n"
-                + "导入后，程序将其统一转码为 GIF，便于在 QQ 界面以表情格式发送。"
+                + "导入后，程序将其统一转码为 GIF，便于在 QQ 或微信中以表情格式发送。"
                 + "根据数量和大小，可能需要一些时间才能完成导入。\n\n"
                 + "发送表情\n"
-                + "单击表情跳转到 QQ 的“发送给”页，选择聊天窗口发送。\n"
+                + "发送表情时会先询问通过哪个软件发送。选择 QQ 或微信后，选择聊天窗口发送。\n"
                 + "“点击预览”打开时，单击将会播放该表情，再次单击以发送。\n\n"
                 + "管理表情\n"
                 + "长按表情进入选择模式，可对表情进行多选、删除、归类等操作，按返回键退出。\n"
                 + "选中后单击“分类”，将表情放进已有分类，或新建分类。一张表情可以同时属于多个分类。\n\n"
                 + "悬浮球\n"
                 + "单击“悬浮”打开悬浮球，打开后单击悬浮球展开面板，发送操作与在应用中时相同。\n"
-                + "在“更多”中可以切换“悬浮球显示”。“只在 QQ 前台”打开时，悬浮球在 QQ 以外的界面将自动隐藏。";
+                + "在“更多”中可以切换“悬浮球显示”。“只在 QQ 或微信前台”打开时，悬浮球在 QQ 和微信以外的界面将自动隐藏。";
         android.text.SpannableString body = new android.text.SpannableString(s);
         for (String h : new String[]{"导入表情", "发送表情", "管理表情", "悬浮球"}) {
             int at = s.indexOf(h);
@@ -1610,11 +1610,26 @@ public class MainActivity extends Activity {
                 .show();
     }
 
-    /** 真的送出去：记一次使用（“常用”排序和“最近”都靠它），再交给 QQ。 */
+    /** 真的要送出去：不管动图还是静图，都先问发到 QQ 还是微信。 */
     private void doSend(Sticker st) {
+        // 两边都当表情收，先让用户选；弹框期间退出预览，取消不算发送。
+        if (repo.previewName != null) {
+            repo.clearPreview();
+            adapter.notifyDataSetChanged();
+            refreshStatus();
+        }
+        SendTargetDialog.show(this, false, target -> sendTo(st, target));
+    }
+
+    /** 选定目标后真正发送：记一次使用（“常用”排序和“最近”都靠它），再交给对应应用。 */
+    private void sendTo(Sticker st, SendTarget target) {
+        if (!target.isInstalled(this)) {
+            Toast.makeText(this, "未安装" + target.label, Toast.LENGTH_SHORT).show();
+            return;
+        }
         repo.markUsed(st.name);
         final boolean recentTab = spFilter.getSelectedItemPosition() == 3;
-        final boolean sent = SendHelper.send(this, st);
+        final boolean sent = SendHelper.send(this, st, target);
         repo.clearPreview();
         if (sent && recentTab) {
             applyFilter();
@@ -1761,7 +1776,7 @@ public class MainActivity extends Activity {
     /** 底部那行状态：预览中的话，先讲清楚怎么收场。 */
     private void refreshStatus() {
         if (repo.previewName != null) {
-            setStatus("预览中，再次单击发送到 QQ，返回键取消");
+            setStatus("预览中，再次单击发送，返回键取消");
             return;
         }
         final String key = repo.getString("filterKey", "all");
@@ -1807,7 +1822,7 @@ public class MainActivity extends Activity {
             }
         }
         statusHint.setText(repo.getInt("preview", 0) == 1
-                ? "单击预览，再次单击发送到 QQ，长按管理"
-                : "单击选中发送到 QQ，长按管理");
+                ? "单击预览，再次单击发送，长按管理"
+                : "单击选中发送，长按管理");
     }
 }

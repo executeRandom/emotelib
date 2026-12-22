@@ -22,12 +22,13 @@ import android.widget.GridView;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 
-/** 贴在屏幕边上的浮球：点开是表情网格，点一张直接发给 QQ。 */
+/** 贴在屏幕边上的浮球：点开是表情网格，点一张先选目标，再发给 QQ 或微信。 */
 public class OverlayService extends Service {
 
     public static volatile boolean running = false;
@@ -59,20 +60,23 @@ public class OverlayService extends Service {
     private int ballX, ballY;
     private LinearLayout chipsRow; // 分类小标签行
 
-    // ---- “只在 QQ 前台显示”----
+    // ---- “只在 QQ 或微信前台显示”----
     // 快切应用时球跟不上手（看着就像“不显示”）根子在这。原来平时 0.7 秒一拍，
     // 实测切出去要将近一秒球才反应。现在平时 0.3 秒，察觉切换后两秒内提速到 0.12 秒：
     // 切过去那一下要快，稳定待着的时候省电（0.3 秒实测约 1% 单核，0.2 秒要 1.5%）。
     private static final long POLL_MS = 300;
     private static final long POLL_FAST_MS = 120;
-    private static final long POLL_WAIT_MS = 300;     // 球正藏着、你在别的应用里：等着盼你回 QQ
+    private static final long POLL_WAIT_MS = 300;     // 球正藏着、你在别的应用里：等着盼你回 QQ/微信
     private static final long POLL_IDLE_MS = 2000;    // 球藏着 + 屏幕关着：没什么可看的，省电
     private static final long BURST_MS = 2000;
     private static final long POLL_STUCK_MS = 3000;   // 一拍超这么久没回来，允许重发
     private static final String QQ_PKG = "com.tencent.mobileqq";
-    private boolean gateOn = true;            // 用户开了“只在 QQ 前台显示”
+    private static final String WECHAT_PKG = "com.tencent.mm";
+    /** 明确已经没有任何 Activity 在恢复状态（比如小窗关闭后只剩暂停/停止事件）。 */
+    private static final String NO_FOREGROUND = "";
+    private boolean gateOn = true;            // 用户开了“只在 QQ 或微信前台显示”
     private boolean usageOk = false;          // 有没有“使用情况访问”权限
-    private boolean qqFront = true;           // 上次判定：QQ 在前台
+    private boolean chatFront = true;         // 上次判定：QQ 或微信在前台
     private volatile boolean allowed = true;  // 现在准不准球露面
     private volatile long burstUntil = 0;     // 提速轮询的截止时刻
     private volatile long pollStart = 0;
@@ -83,6 +87,13 @@ public class OverlayService extends Service {
     // 记住最近一次读到的前台包名。系统的事件窗口过期后 queryEvents 会返回空，
     // 这时不能当成“不知道”，否则球会在桌面上莫名其妙冒出来。
     private volatile String lastKnownPkg = null;
+    /** 前台状态表与增量游标只在后台轮询线程里动，用这把锁防止冷启动与轮询并发初始化。 */
+    private final Object fgLock = new Object();
+    /** key = 包名/Activity 名，value = 包名；按恢复顺序排列，最后一个仍是 RESUMED 的就是前台。 */
+    private final java.util.LinkedHashMap<String, String> resumedActivities =
+            new java.util.LinkedHashMap<>();
+    private long usageCursor = 0;             // 已处理到的 UsageEvents 时间戳（毫秒）
+    private boolean fgInitialized = false;    // 是否已经处理过至少一条前后台事件
     private volatile long lastTickAt = 0;     // 主线程上一次轮询的时刻（诊断用）
 
     private final Runnable poller = new Runnable() {
@@ -101,7 +112,7 @@ public class OverlayService extends Service {
     /** 看一次：该不该让球露面。问系统的那步丢到后台线程，别卡住浮窗。 */
     private void tick() {
         long now = System.currentTimeMillis();
-        // 节奏：刚察觉切换 → 0.2 秒抢速度；球正藏着（在别的应用里）→ 0.3 秒，早点盼到 QQ；
+        // 节奏：刚察觉切换 → 0.2 秒抢速度；球正藏着（在别的应用里）→ 0.3 秒，早点盼到 QQ 或微信；
         // 球藏着且屏幕关着 → 2 秒省电；其余 0.7 秒。
         long period;
         if (now < burstUntil) {
@@ -154,7 +165,7 @@ public class OverlayService extends Service {
                 usageOk = fok;
                 boolean changed = fpkg != null && !fpkg.equals(fgPkg);
                 if (fpkg != null) {
-                    fgPkg = fpkg;          // 读不到时别把上次记住的包名抹成 null
+                    fgPkg = fpkg;          // null 表示这一拍没读到事件；NO_FOREGROUND 表示明确没有前台
                 }
                 if (changed) {
                     // 刚发现切换：接下来三秒提速轮询，把这一轮来回切的状态尽快追平
@@ -162,24 +173,24 @@ public class OverlayService extends Service {
                     Repo.log("前台变化 → " + shortPkg(fpkg) + "（事件落盘延迟 "
                             + (System.currentTimeMillis() - fts) + "ms）" + evTail);
                 }
-                boolean qq;
+                boolean chatApp;
                 if (fpkg == null) {
                     // 读不到事件就维持上次判断。以前是连着三拍读不到就把球放出来，
                     // 结果人停在桌面十几分钟、系统事件窗口过期，球就自己冒出来赖着不走。
                     nullStreak++;
-                    qq = qqFront;
+                    chatApp = chatFront;
                     if (nullStreak == 3) {
-                        Repo.log("前台连续读不到（3 拍）→ 维持上次判断 qq=" + qq);
+                        Repo.log("前台连续读不到（3 拍）→ 维持上次判断 chatApp=" + chatApp);
                     }
                 } else {
                     nullStreak = 0;
-                    qq = isQq(fpkg);
-                    qqFront = qq;
+                    chatApp = isSupportedApp(fpkg);
+                    chatFront = chatApp;
                 }
                 boolean before = allowed;
-                allowed = !fok || qq;
+                allowed = !fok || chatApp;
                 if (allowed != before) {
-                    Repo.log("浮球显示 → " + (allowed ? "显示" : "藏起来（当前不在 QQ）")
+                    Repo.log("浮球显示 → " + (allowed ? "显示" : "藏起来（当前不在 QQ/微信）")
                             + " 依据=" + shortPkg(fpkg));
                 }
                 if (!allowed && panel != null) {
@@ -222,18 +233,45 @@ public class OverlayService extends Service {
         }
     }
 
-    /** 最近一个“切到前台”的是谁：先看 6 秒窗口，空就退到 60 秒，再空就用上次记住的。
-     *  读不到返回 null 只在冷启动、一次都没读到过时发生。 */
+    /**
+     * 当前实际在前台的是谁。
+     *
+     * 不能只看“最后一次切到前台的事件”：QQ 从通知横幅下拉成 ColorOS 自由浮窗时会产生
+     * QQ 的 RESUMED；浮窗关掉时底层应用可能一直保持 RESUMED，系统只补一条 QQ 的
+     * PAUSED/STOPPED。如果只记最后一次 RESUMED，就会永远停在 QQ，球收不回去。
+     *
+     * 状态表跨轮询保留，每次只消费游标之后的新事件。不能每拍只用最近几秒重建：
+     * 人在应用里静置久了，旧页面补来的 PAUSED/STOPPED 会找不到它更早的 RESUMED，
+     * 从而把仍然在前台的应用误清掉。
+     *
+     * 返回值：包名 = 当前栈顶仍在 RESUMED 的应用；NO_FOREGROUND = 明确的“没有前台”；
+     * null = 初始化时完全没有事件或读取异常，沿用上次结果。
+     */
     private String lastForegroundPkg() {
-        String last = lastForeground(6000);
-        if (last == null) {
-            last = lastForeground(60 * 1000);
+        synchronized (fgLock) {
+            try {
+                boolean gotEvents = pollForegroundEvents();
+                if (!fgInitialized && gotEvents) {
+                    fgInitialized = true;
+                }
+                String top = null;
+                for (String p : resumedActivities.values()) {
+                    top = p;
+                }
+                if (top != null) {
+                    lastKnownPkg = top;
+                    return top;
+                }
+                if (fgInitialized) {
+                    lastKnownPkg = null;
+                    return NO_FOREGROUND;
+                }
+                return lastKnownPkg;
+            } catch (Throwable t) {
+                Repo.log("前台检测出错（忽略） " + t);
+                return lastKnownPkg;
+            }
         }
-        if (last != null) {
-            lastKnownPkg = last;
-            return last;
-        }
-        return lastKnownPkg;
     }
 
     private static boolean isQq(String pkg) {
@@ -241,9 +279,21 @@ public class OverlayService extends Service {
                 || pkg.equals("com.tencent.tim"));
     }
 
+    private static boolean isWechat(String pkg) {
+        return WECHAT_PKG.equals(pkg);
+    }
+
+    /** 球会跟着露面的聊天应用：QQ 系和微信。 */
+    private static boolean isSupportedApp(String pkg) {
+        return isQq(pkg) || isWechat(pkg);
+    }
+
     private static String shortPkg(String pkg) {
         if (pkg == null) {
             return "null";
+        }
+        if (pkg.isEmpty()) {
+            return "none";
         }
         return pkg.startsWith("com.tencent.") ? pkg.substring("com.tencent.".length()) : pkg;
     }
@@ -259,39 +309,95 @@ public class OverlayService extends Service {
         }
     }
 
-    /** 取最近一个“切到前台”事件是谁（顺带记下事件时间与最近几个事件，方便事后查）。 */
-    private String lastForeground(long windowMs) {
-        try {
-            android.app.usage.UsageStatsManager usm = (android.app.usage.UsageStatsManager)
-                    getSystemService(Context.USAGE_STATS_SERVICE);
-            if (usm == null) {
-                return null;
+    /**
+     * 从游标之后增量读取 UsageEvents，更新 Activity 状态表。
+     *
+     * 冷启动第一次直接回看 12 小时补状态；之后每次只读新事件。Activity 级的恢复/暂停
+     * 不能按包名整包删，否则同一应用内新页面已经 RESUMED、旧页面又补一条 PAUSED 时
+     * 会把前台误清掉。返回值表示这一次是否读到了至少一条相关事件。
+     */
+    private boolean pollForegroundEvents() {
+        android.app.usage.UsageStatsManager usm = (android.app.usage.UsageStatsManager)
+                getSystemService(Context.USAGE_STATS_SERVICE);
+        if (usm == null) {
+            return false;
+        }
+        long now = System.currentTimeMillis();
+        boolean cold = usageCursor == 0;
+        long begin = cold ? now - 12 * 60 * 60 * 1000L : usageCursor + 1;
+        if (begin > now) {
+            return false;
+        }
+        android.app.usage.UsageEvents ev = usm.queryEvents(begin, now);
+        if (ev == null) {
+            return false;
+        }
+        android.app.usage.UsageEvents.Event e = new android.app.usage.UsageEvents.Event();
+        java.util.ArrayDeque<String> recent = new java.util.ArrayDeque<>();
+        boolean any = false;
+        while (ev.hasNextEvent()) {
+            ev.getNextEvent(e);
+            int t = e.getEventType();
+            boolean resumed = t == android.app.usage.UsageEvents.Event.MOVE_TO_FOREGROUND
+                    || t == android.app.usage.UsageEvents.Event.ACTIVITY_RESUMED;
+            boolean ended = t == android.app.usage.UsageEvents.Event.MOVE_TO_BACKGROUND
+                    || t == android.app.usage.UsageEvents.Event.ACTIVITY_PAUSED
+                    || t == android.app.usage.UsageEvents.Event.ACTIVITY_STOPPED;
+            if (!resumed && !ended) {
+                continue;
             }
-            long now = System.currentTimeMillis();
-            android.app.usage.UsageEvents ev = usm.queryEvents(now - windowMs, now);
-            if (ev == null) {
-                return null;
+            long ts = e.getTimeStamp();
+            // 查询起点是上一游标 +1；这里再挡一次乱序/重复的旧事件，免得倒着改状态。
+            if (ts <= usageCursor) {
+                continue;
             }
-            android.app.usage.UsageEvents.Event e = new android.app.usage.UsageEvents.Event();
-            String last = null;
-            java.util.ArrayDeque<String> recent = new java.util.ArrayDeque<>();
-            while (ev.hasNextEvent()) {
-                ev.getNextEvent(e);
-                int t = e.getEventType();
-                if (t == android.app.usage.UsageEvents.Event.MOVE_TO_FOREGROUND
-                        || t == android.app.usage.UsageEvents.Event.ACTIVITY_RESUMED) {
-                    last = e.getPackageName();
-                    lastEventTs = e.getTimeStamp();
-                    recent.addFirst(shortPkg(last) + "@" + (now - lastEventTs) + "ms");
-                    while (recent.size() > 4) {
-                        recent.removeLast();
+            String pkg = e.getPackageName();
+            if (pkg == null || pkg.isEmpty()) {
+                usageCursor = ts;
+                continue;
+            }
+            String cls = e.getClassName();
+            String key = pkg + "/" + (cls == null ? "" : cls);
+            if (resumed) {
+                resumedActivities.remove(key);
+                resumedActivities.put(key, pkg);
+                pushRecent(recent, shortPkg(pkg) + "↑@" + (now - ts) + "ms");
+            } else {
+                if (cls == null || cls.isEmpty()) {
+                    // 老事件可能没带 Activity 名，此时只能把这个包恢复着的记录都摘掉。
+                    java.util.Iterator<java.util.Map.Entry<String, String>> it =
+                            resumedActivities.entrySet().iterator();
+                    while (it.hasNext()) {
+                        if (it.next().getValue().equals(pkg)) {
+                            it.remove();
+                        }
                     }
+                } else {
+                    resumedActivities.remove(key);
                 }
+                pushRecent(recent, shortPkg(pkg) + "↓@" + (now - ts) + "ms");
             }
+            usageCursor = ts;
+            lastEventTs = ts;
+            any = true;
+        }
+        if (any) {
             evTail = recent.isEmpty() ? "" : "；最近事件 " + String.join(" ", recent);
-            return last;
-        } catch (Throwable t) {
-            return null;
+            if (cold) {
+                String top = null;
+                for (String p : resumedActivities.values()) {
+                    top = p;
+                }
+                Repo.log("冷启动补到前台: " + shortPkg(top));
+            }
+        }
+        return any;
+    }
+
+    private static void pushRecent(java.util.ArrayDeque<String> recent, String item) {
+        recent.addFirst(item);
+        while (recent.size() > 8) {
+            recent.removeLast();
         }
     }
 
@@ -359,18 +465,6 @@ public class OverlayService extends Service {
         repo = Repo.get(this);
         gateOn = repo.getInt("ballqq", 1) == 1;
         usageOk = hasUsageAccess(this);
-        // 冷启动先补一次长时间窗，别拿“一次都没读到”当“不在 QQ”。
-        // 放后台线程：12 小时的 queryEvents 在 ColorOS 上可能要几百毫秒。
-        repo.pool.execute(() -> {
-            try {
-                String seed = lastForeground(12 * 60 * 60 * 1000);
-                if (seed != null) {
-                    lastKnownPkg = seed;
-                    Repo.log("冷启动补到前台: " + shortPkg(seed));
-                }
-            } catch (Throwable ignored) {
-            }
-        });
         filter = repo.getString("ovfilterKey", "all");
         wm = (WindowManager) getSystemService(WINDOW_SERVICE);
         startForeground(1, buildNotification());
@@ -649,6 +743,27 @@ public class OverlayService extends Service {
         Repo.log("面板已收起");
     }
 
+    /** 把这张表情交给不带界面的中转页，由 Activity 向目标应用投递分享意图。 */
+    private void launchSend(final Sticker st, final SendTarget target) {
+        if (!target.isInstalled(this)) {
+            Toast.makeText(this, "未安装" + target.label, Toast.LENGTH_SHORT).show();
+            return;
+        }
+        repo.markUsed(st.name);
+        repo.clearPreview();
+        hidePanel();
+        Intent si = new Intent(this, SendActivity.class);
+        si.putExtra(SendActivity.EXTRA_URI, st.uri.toString());
+        si.putExtra(SendActivity.EXTRA_NAME, st.name);
+        si.putExtra(SendActivity.EXTRA_TARGET, target.name());
+        si.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        try {
+            startActivity(si);
+        } catch (Throwable t) {
+            Repo.log("启动发送中转失败 " + t);
+        }
+    }
+
     private void buildPanel() {
         // 绝对定位：每块都给明确尺寸和偏移，不用 weight / wrap_content，
         // 因为浮窗里 LinearLayout 的测量结果不可靠（表头会被撑到面板中间，后面的子视图全不画）
@@ -749,20 +864,20 @@ public class OverlayService extends Service {
                 adapter.notifyDataSetChanged();
                 return;
             }
-            repo.markUsed(st.name);
-            repo.clearPreview();
-            hidePanel();
-            // 从 Service 直接投递 QQ 会缺 NEW_TASK；交给中转页，由 Activity 发起分享
-            android.content.Intent si = new android.content.Intent(
-                    OverlayService.this, SendActivity.class);
-            si.putExtra(SendActivity.EXTRA_URI, st.uri.toString());
-            si.putExtra(SendActivity.EXTRA_NAME, st.name);
-            si.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
-            try {
-                startActivity(si);
-            } catch (Throwable t) {
-                Repo.log("启动发送中转失败 " + t);
+            // 前台能唯一对应到正式 QQ 或微信时直接发；其余情况才让用户手动选。
+            SendTarget direct = usageOk ? SendTarget.fromForegroundPackage(fgPkg) : null;
+            if (direct != null) {
+                Repo.log("浮窗发送：前台=" + shortPkg(fgPkg) + " → 自动发往 " + direct.label);
+                launchSend(st, direct);
+                return;
             }
+            Repo.log("浮窗发送：前台=" + shortPkg(fgPkg) + " 无法唯一确定目标 → 弹窗选择");
+            repo.clearPreview();
+            if (adapter != null) {
+                adapter.notifyDataSetChanged();
+            }
+            hidePanel();
+            SendTargetDialog.show(this, true, target -> launchSend(st, target));
         });
         grid = g;
         // 表头（+ 分类行）贴着球那一头，网格占剩下的地方

@@ -1,5 +1,6 @@
 package com.lorem.picker;
 
+import android.content.ClipData;
 import android.content.ComponentName;
 import android.content.ContentResolver;
 import android.content.ContentValues;
@@ -16,22 +17,24 @@ import java.io.OutputStream;
 public class SendHelper {
 
     private static final String TAG = "picker";
-    private static final String QQ_PKG = "com.tencent.mobileqq";
-    private static final String QQ_FORWARD = "com.tencent.mobileqq.activity.JumpActivity";
     private static final String ALBUM = "Pictures/表情发送";
 
-    /** 先直接把库里的文件交给 QQ；系统不接受时再退回相册副本。 */
-    public static boolean send(Context ctx, Sticker s) {
-        if (shareTo(ctx, s.uri)) {
-            Log.i(TAG, "直接分享库内文件 ok");
+    /** 先直接把库里的文件交给目标应用；系统不接受时再退回相册副本。 */
+    public static boolean send(Context ctx, Sticker s, SendTarget target) {
+        if (!target.isInstalled(ctx)) {
+            Toast.makeText(ctx, "未安装" + target.label, Toast.LENGTH_SHORT).show();
+            return false;
+        }
+        if (shareTo(ctx, s.uri, target)) {
+            Log.i(TAG, "直接分享库内文件 ok → " + target.label);
             return true;
         }
-        Log.w(TAG, "直接分享不成立，退回相册副本");
-        return sendViaAlbum(ctx, s);
+        Log.w(TAG, "直接分享到 " + target.label + " 不成立，退回相册副本");
+        return sendViaAlbum(ctx, s, target);
     }
 
-    /** 旧路径：登记进系统媒体库（相册里的“表情发送”），再拿系统地址分享给 QQ。 */
-    private static boolean sendViaAlbum(Context ctx, Sticker s) {
+    /** 旧路径：登记进系统媒体库（相册里的“表情发送”），再拿系统地址分享给目标应用。 */
+    private static boolean sendViaAlbum(Context ctx, Sticker s, SendTarget target) {
         ContentResolver cr = ctx.getContentResolver();
         Uri out = null;
         try {
@@ -64,24 +67,26 @@ public class SendHelper {
                 } catch (Exception ignored) {
                 }
             }
-            return sendViaSelf(ctx, s);
+            return sendViaSelf(ctx, s, target);
         }
-        return shareTo(ctx, out) || shareChooser(ctx, out);
+        return shareTo(ctx, out, target) || shareChooser(ctx, out);
     }
 
-    private static boolean shareTo(Context a, Uri uri) {
+    private static boolean shareTo(Context a, Uri uri, SendTarget target) {
         Intent i = new Intent(Intent.ACTION_SEND);
         i.setType("image/gif");
         i.putExtra(Intent.EXTRA_STREAM, uri);
-        // 不能带 NEW_TASK：QQ 已经在运行时，系统只会把它的任务调到前台，分享意图被丢掉。
+        // ClipData 让读取授权随 URI 一起交给目标应用。
+        i.setClipData(ClipData.newUri(a.getContentResolver(), "sticker", uri));
+        // 不能带 NEW_TASK：目标已经在运行时，系统只会把它的任务调到前台，分享意图被丢掉。
         // CLEAR_TOP 则能让它把新的分享意图交给已经在跑的那个实例。
         i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_CLEAR_TOP);
-        i.setComponent(new ComponentName(QQ_PKG, QQ_FORWARD));
+        i.setComponent(new ComponentName(target.packageName, target.shareActivity));
         try {
             a.startActivity(i);
             return true;
         } catch (Exception e) {
-            Log.w(TAG, "投 QQ 失败: " + e);
+            Log.w(TAG, "投 " + target.label + " 失败: " + e);
             return false;
         }
     }
@@ -90,6 +95,7 @@ public class SendHelper {
         Intent i = new Intent(Intent.ACTION_SEND);
         i.setType("image/gif");
         i.putExtra(Intent.EXTRA_STREAM, uri);
+        i.setClipData(ClipData.newUri(a.getContentResolver(), "sticker", uri));
         i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
         try {
             a.startActivity(Intent.createChooser(i, "发送到"));
@@ -100,8 +106,8 @@ public class SendHelper {
         }
     }
 
-    /** 兜底：走我们自己的 provider（QQ 可能不认，权当备用）。 */
-    private static boolean sendViaSelf(Context a, Sticker s) {
+    /** 兜底：走我们自己的 provider（有的应用可能不认，权当备用）。 */
+    private static boolean sendViaSelf(Context a, Sticker s, SendTarget target) {
         ContentResolver cr = a.getContentResolver();
         java.io.File out;
         try {
@@ -122,7 +128,7 @@ public class SendHelper {
             return false;
         }
         Uri uri = Uri.parse("content://" + ShareProvider.AUTHORITY + "/" + out.getName());
-        return shareTo(a, uri) || shareChooser(a, uri);
+        return shareTo(a, uri, target) || shareChooser(a, uri);
     }
 
     /** 清掉一天前丢进相册的临时图。 */
